@@ -1,25 +1,22 @@
-# 🎈 Blank app template
+# Rancidity Predictor AI — Streamlit website
 
-A simple Streamlit app template for you to modify!
+This deployment package turns the existing Colab prototype into a Streamlit web app.
 
-[![Open in Streamlit](https://static.streamlit.io/badges/streamlit_badge_black_white.svg)](https://blank-app-template.streamlit.app/)
+## Included integrations
+- Open Food Facts: product barcode lookup and product-name search
+- PubChem: molecular-weight reference for oleic, linoleic and palmitic acids
+- Groq: AI explanation using the project context (optional secret)
+- User-entered storage conditions
 
-### How to run it on your own machine
+## Deploy on Streamlit Community Cloud
+1. Create a GitHub repository.
+2. Upload `streamlit_app.py` and `requirements.txt` to the repository root.
+3. In Streamlit Community Cloud, choose **New app**, select that repository, and set the main file to `streamlit_app.py`.
+4. In the app settings → **Secrets**, add:
+   `GROQ_API_KEY = "your_groq_key"`
+5. Deploy.
 
-Prerequisite: install `uv` if you don't already have it.
+Never put API keys in the Python file or commit them to GitHub.
 
-```
-$ curl -LsSf https://astral.sh/uv/install.sh | sh
-```
-
-1. Sync the dependencies
-
-   ```
-   $ uv sync
-   ```
-
-2. Run the app
-
-   ```
-   $ uv run streamlit run streamlit_app.py
-   ```
+## Important
+The notebook's original weighted risk formula is an experimental heuristic, not a validated scientific model. This website deliberately refuses to calculate a score when the product's MUFA or PUFA values are missing instead of silently substituting estimated values. The score is not a probability, safety verdict, measured oxidation result, or validated shelf-life estimate.
