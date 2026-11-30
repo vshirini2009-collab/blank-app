@@ -1,4 +1,3 @@
-
 import os
 import base64
 from io import BytesIO
@@ -102,15 +101,31 @@ def analyze_photos(food_data_url, storage_data_url, extra_context):
         raise RuntimeError("GROQ_API_KEY is missing. Add it in Streamlit app Settings → Secrets.")
     client = Groq(api_key=key)
     prompt = f"""
-You are assisting a student food-oxidation screening prototype.
-Study both images:
-1) FOOD PHOTO: describe the food you can visually identify and any visible appearance features only.
-2) STORAGE PHOTO: describe visible storage-environment features only (for example, indoor/outdoor clues, packaging, sunlight, open shelves, refrigerator-like setting). Do not infer exact temperature, humidity, oxygen, storage duration, or invisible conditions from a photo.
-3) State uncertainty and ask for confirmation if food identification is unclear.
-4) Give practical storage suggestions appropriate to the visible context.
-5) Never claim the food is safe or unsafe to eat. A photo cannot confirm chemical rancidity, microbial safety, oxidation level, or remaining shelf life.
-User-provided context: {extra_context}
-Return clear sections titled Food identified, What is visible, Storage-place observations, What cannot be determined from photos, and Practical suggestions.
+You are a concise food-storage analyst. Examine both images and the supplied context.
+FOOD PHOTO: identify the food and visible condition.
+STORAGE PHOTO: identify only visible storage features.
+User-provided information: {extra_context}
+
+Return ONLY these four short sections, in this order, under 90 words total:
+
+### ⏳ Remaining Shelf Life
+If a credible food-specific shelf-life baseline, packaging/opening status,
+and actual storage history are available, provide a cautious preliminary
+remaining range in days and state that it is unvalidated.
+Otherwise write exactly: Insufficient data for a reliable day estimate.
+Do NOT invent a number or derive days from appearance or an oxidation score.
+
+### Oxidation / Freshness Risk
+Low / Moderate / High / Cannot determine (preliminary only).
+
+### Main Reason
+One brief sentence distinguishing visible observations from inference.
+
+### Recommended Action
+Two short practical storage suggestions.
+
+Never infer exact temperature, humidity, oxygen, microbial safety or chemical
+rancidity from photographs. Do not declare the food safe or unsafe.
 """
     result = client.chat.completions.create(
         model=GROQ_VISION_MODEL,
@@ -125,7 +140,7 @@ Return clear sections titled Food identified, What is visible, Storage-place obs
             ],
         }],
         temperature=0.2,
-        max_tokens=900,
+        max_tokens=300,
     )
     return result.choices[0].message.content
 
@@ -145,8 +160,11 @@ location_type = st.selectbox("Where is the food stored?", ["Warehouse", "Room / 
 product_name = st.text_input("Food name (if you know it)", placeholder="Example: roasted peanuts")
 with st.expander("Add measured storage readings (optional)"):
     st.caption("Enter readings from a thermometer or sensor if available. Do not estimate values from the photo.")
+    has_temperature = st.checkbox("I measured temperature", value=False)
     temperature = st.number_input("Temperature (°C)", min_value=-30.0, max_value=80.0, value=25.0, step=0.5)
+    has_humidity = st.checkbox("I measured humidity", value=False)
     humidity = st.number_input("Relative humidity (%)", min_value=0.0, max_value=100.0, value=50.0, step=1.0)
+    has_oxygen = st.checkbox("I measured oxygen", value=False)
     oxygen = st.number_input("Oxygen (%)", min_value=0.0, max_value=100.0, value=21.0, step=0.5)
     days_stored = st.number_input("Days in storage (if known)", min_value=0, max_value=5000, value=0, step=1)
     light_exposure = st.selectbox("Direct light exposure", ["Not sure", "Yes", "No"])
@@ -193,7 +211,8 @@ if st.session_state.off_product:
     p = st.session_state.off_product
     st.caption(f"Nutrition source: Open Food Facts · {p.get('product_name') or 'Product name not listed'}")
     nutrition = get_nutrition(p)
-    st.dataframe([{"Nutrient (per 100 g)": k, "Value": v if v is not None else "Not available"} for k, v in nutrition.items()], use_container_width=True, hide_index=True)
+    with st.expander("View nutrition details"):
+        st.dataframe([{"Nutrient (per 100 g)": k, "Value": v if v is not None else "Not available"} for k, v in nutrition.items()], use_container_width=True, hide_index=True)
 
 # 4. Generate report
 st.markdown("### 3️⃣ Generate your report")
@@ -206,9 +225,9 @@ if st.button("🔍 Analyse my food and storage", type="primary", disabled=not (f
             context = {
                 "user_food_name": product_name or None,
                 "selected_storage_type": location_type,
-                "measured_temperature_C": temperature,
-                "measured_relative_humidity_percent": humidity,
-                "measured_oxygen_percent": oxygen,
+                "measured_temperature_C": temperature if has_temperature else None,
+                "measured_relative_humidity_percent": humidity if has_humidity else None,
+                "measured_oxygen_percent": oxygen if has_oxygen else None,
                 "days_stored": days_stored,
                 "direct_light_exposure": light_exposure,
                 "Open_Food_Facts_product": (st.session_state.off_product or {}).get("product_name"),
@@ -220,21 +239,26 @@ if st.button("🔍 Analyse my food and storage", type="primary", disabled=not (f
         st.error(f"Could not complete the photo analysis: {e}")
 
 if "photo_report" in st.session_state and st.session_state.photo_report:
-    st.markdown("### 📋 Your photo analysis report")
+    st.markdown("### ⏳ Remaining shelf life assessment")
     st.markdown(st.session_state.photo_report)
 
     if st.session_state.off_product:
         n = get_nutrition(st.session_state.off_product)
-        score, reason = experimental_score(
-            n, temperature, humidity, oxygen, light_exposure == "Yes"
-        )
-        st.markdown("#### Experimental oxidation screening")
-        if score is None:
-            st.warning(reason)
+        if has_temperature and has_humidity and has_oxygen:
+            score, reason = experimental_score(
+                n, temperature, humidity, oxygen, light_exposure == "Yes"
+            )
         else:
-            st.metric("Experimental screening score", f"{score} / 100")
-            st.progress(score / 100)
-        st.caption("This prototype score is an unvalidated heuristic. It is not a measured oxidation result, probability, food-safety verdict, or validated shelf-life estimate.")
+            score, reason = None, "Enter actual temperature, humidity, and oxygen measurements to calculate the experimental score."
+        with st.expander("Experimental oxidation screening (optional)"):
+            if score is None:
+                st.warning(reason)
+            else:
+                st.metric("Experimental screening score", f"{score} / 100")
+                st.progress(score / 100)
+            st.caption("Unvalidated heuristic; not a shelf-life or safety measurement.")
+        # End optional oxidation screening
+
 
 st.divider()
 with st.expander("ℹ️ Important information"):
@@ -242,8 +266,5 @@ with st.expander("ℹ️ Important information"):
         "Photo analysis describes visible features only. A picture cannot confirm chemical rancidity, "
         "microbial contamination, food safety, or remaining shelf life. Temperature, humidity and oxygen "
         "must come from actual measurements, not guesses from an image. This is an educational prototype."
-    )                 
+    )
 
-    
-                
-     
