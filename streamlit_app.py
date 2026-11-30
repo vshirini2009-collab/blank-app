@@ -1,170 +1,247 @@
-import os
+ import os
+import base64
+from io import BytesIO
+
 import requests
 import streamlit as st
 from groq import Groq
+from PIL import Image
 
 APP_TITLE = "Rancidity Predictor AI"
-OFF_HEADERS = {"User-Agent": "RancidityPredictor/1.0 (student project)"}
-GROQ_MODEL = "openai/gpt-oss-120b"
+OFF_HEADERS = {"User-Agent": "RancidityPredictor/2.0 (student project)"}
+GROQ_VISION_MODEL = "qwen/qwen3.8-27b"
 
 st.set_page_config(page_title=APP_TITLE, page_icon="🥜", layout="centered")
+
 st.markdown("""
 <style>
-.block-container{max-width:850px;padding-top:1.2rem;padding-bottom:3rem}
-.hero{padding:1.4rem;border-radius:20px;background:linear-gradient(125deg,#0b3b36,#167d68);color:white;margin-bottom:1rem}
-.hero h1{color:white;font-size:2rem}.hero p{color:#e5fff6;font-size:1rem}
-div.stButton>button{min-height:3rem;width:100%;border-radius:12px;font-weight:650}
-div[data-testid="stMetric"]{border:1px solid rgba(128,128,128,.25);border-radius:14px;padding:12px}
-@media(max-width:600px){.block-container{padding-left:1rem;padding-right:1rem}.hero h1{font-size:1.55rem}}
+.block-container {max-width: 900px; padding-top: 1.1rem; padding-bottom: 3rem;}
+.hero {padding: 1.5rem; border-radius: 20px; background: linear-gradient(125deg,#0b3b36,#167d68); color: white; margin-bottom: 1rem;}
+.hero h1 {color: white; font-size: 2rem; margin-bottom: .35rem;}
+.hero p {color: #e5fff6; font-size: 1rem; margin: 0;}
+div.stButton > button {min-height: 3rem; width: 100%; border-radius: 12px; font-weight: 650;}
+div[data-testid="stMetric"] {border: 1px solid rgba(128,128,128,.25); border-radius: 14px; padding: 12px;}
+div[data-testid="stFileUploader"] {border: 1px dashed rgba(40,150,110,.7); border-radius: 14px; padding: .5rem;}
+@media(max-width:600px) {.block-container{padding-left:1rem;padding-right:1rem}.hero h1{font-size:1.55rem}}
 </style>
 """, unsafe_allow_html=True)
-st.markdown('<div class="hero"><h1>🥜 Food Freshness Assistant</h1><p>Explore how food type and storage conditions may affect oxidation.</p></div>', unsafe_allow_html=True)
-st.info("Follow the steps below. Choose your food, enter storage conditions, then view the information.")
+
+st.markdown("""
+<div class="hero">
+<h1>🥜 Rancidity Predictor AI</h1>
+<p>Upload photos of your food and its storage place to receive an AI-assisted screening report.</p>
+</div>
+""", unsafe_allow_html=True)
+
+st.info("Take two pictures: one of the food and one of where it is stored. Add actual storage readings if you have them.")
 
 @st.cache_data(ttl=3600, show_spinner=False)
-def get_off_product(barcode):
-    r=requests.get(f"https://world.openfoodfacts.org/api/v2/product/{barcode}.json",headers=OFF_HEADERS,timeout=20)
+def get_off_product(barcode: str):
+    url = f"https://world.openfoodfacts.org/api/v2/product/{barcode}.json"
+    r = requests.get(url, headers=OFF_HEADERS, timeout=20)
     r.raise_for_status()
-    data=r.json()
-    return data.get("product",{}) if data.get("status")==1 else None
+    data = r.json()
+    return data.get("product", {}) if data.get("status") == 1 else None
 
 @st.cache_data(ttl=1800, show_spinner=False)
-def search_off_products(query):
-    r=requests.get("https://world.openfoodfacts.org/cgi/search.pl",params={"search_terms":query,"search_simple":1,"action":"process","json":1,"page_size":8},headers=OFF_HEADERS,timeout=25)
+def search_off_products(query: str):
+    url = "https://world.openfoodfacts.org/cgi/search.pl"
+    params = {"search_terms": query, "search_simple": 1, "action": "process", "json": 1, "page_size": 8}
+    r = requests.get(url, params=params, headers=OFF_HEADERS, timeout=25)
     r.raise_for_status()
-    return r.json().get("products",[])
-
-@st.cache_data(ttl=86400, show_spinner=False)
-def pubchem_molecular_weights():
-    out={}
-    for acid in ["Oleic acid","Linoleic acid","Palmitic acid"]:
-        try:
-            u=f"https://pubchem.ncbi.nlm.nih.gov/rest/pug/compound/name/{acid}/property/MolecularWeight/JSON"
-            r=requests.get(u,timeout=15); r.raise_for_status()
-            out[acid]=r.json()["PropertyTable"]["Properties"][0]["MolecularWeight"]
-        except Exception: out[acid]=None
-    return out
+    return r.json().get("products", [])
 
 def get_nutrition(product):
-    n=product.get("nutriments") or {}
-    keys={"Energy (kcal)":"energy-kcal_100g","Total fat (g)":"fat_100g","Saturated fat (g)":"saturated-fat_100g","Monounsaturated fat (g)":"monounsaturated-fat_100g","Polyunsaturated fat (g)":"polyunsaturated-fat_100g","Protein (g)":"proteins_100g"}
-    return {k:n.get(v) for k,v in keys.items()}
+    n = product.get("nutriments") or {}
+    keys = {
+        "Energy (kcal)": "energy-kcal_100g",
+        "Total fat (g)": "fat_100g",
+        "Saturated fat (g)": "saturated-fat_100g",
+        "Monounsaturated fat (g)": "monounsaturated-fat_100g",
+        "Polyunsaturated fat (g)": "polyunsaturated-fat_100g",
+        "Protein (g)": "proteins_100g",
+    }
+    return {label: n.get(key) for label, key in keys.items()}
 
-def calculate_experimental_score(n,temperature,humidity,oxygen,light):
-    pu=n.get("Polyunsaturated fat (g)"); mu=n.get("Monounsaturated fat (g)")
-    if pu is None or mu is None:
-        return None,["The food database does not provide both MUFA and PUFA values. Missing values have not been guessed."]
-    score=float(pu)*.5+float(mu)*.2
-    if temperature>30: score+=20
-    if humidity>70: score+=10
-    if oxygen>15: score+=20
-    if light: score+=10
-    return round(min(score,100),2),[]
+def experimental_score(nutrition, temperature, humidity, oxygen, light):
+    pufa = nutrition.get("Polyunsaturated fat (g)")
+    mufa = nutrition.get("Monounsaturated fat (g)")
+    if pufa is None or mufa is None:
+        return None, "A score cannot be calculated because the food database is missing MUFA or PUFA values. Missing values are not guessed."
+    score = float(pufa) * 0.5 + float(mufa) * 0.2
+    if temperature > 30:
+        score += 20
+    if humidity > 70:
+        score += 10
+    if oxygen > 15:
+        score += 20
+    if light:
+        score += 10
+    return round(min(score, 100), 2), None
 
-def make_agent_answer(question,product,nutrition,conditions,score,warnings):
-    key=os.getenv("GROQ_API_KEY","").strip()
-    try: key=st.secrets.get("GROQ_API_KEY",key).strip()
-    except Exception: pass
-    if not key: return None,"AI helper is not connected. Add GROQ_API_KEY in Streamlit app Secrets. Product information still works."
-    client=Groq(api_key=key)
-    context={"product":{"name":product.get("product_name"),"brand":product.get("brands"),"barcode":product.get("code"),"nutrition_per_100g":nutrition},"storage_conditions":conditions,"experimental_score":score,"warnings":warnings}
-    system="""You explain results for a student Rancidity Predictor prototype. Use only supplied context. Never invent missing fatty-acid values. The score is an unvalidated experimental heuristic, not measured rancidity, probability, food-safety verdict, or validated shelf life. Explain missing data clearly. Give cautious practical storage suggestions. Never claim food is safe to eat."""
-    res=client.chat.completions.create(model=GROQ_MODEL,messages=[{"role":"system","content":system},{"role":"user","content":"Question: "+question+"\n\nProject data:\n"+str(context)}],temperature=.2,max_tokens=600)
-    return res.choices[0].message.content,None
+def image_to_data_url(uploaded_file):
+    image = Image.open(uploaded_file).convert("RGB")
+    image.thumbnail((1200, 1200))
+    buffer = BytesIO()
+    image.save(buffer, format="JPEG", quality=85)
+    encoded = base64.b64encode(buffer.getvalue()).decode("utf-8")
+    return "data:image/jpeg;base64," + encoded, image
 
-if "product" not in st.session_state: st.session_state.product=None
-if "search_results" not in st.session_state: st.session_state.search_results=[]
-if "ai_answer" not in st.session_state: st.session_state.ai_answer=None
+def get_groq_key():
+    key = os.getenv("GROQ_API_KEY", "").strip()
+    try:
+        key = st.secrets.get("GROQ_API_KEY", key).strip()
+    except Exception:
+        pass
+    return key
 
-st.markdown("### 1️⃣ Choose your food")
-mode=st.radio("How would you like to find it?",["Search by food name","Enter barcode"],horizontal=True)
-if mode=="Search by food name":
-    q=st.text_input("Food name",value="roasted peanuts",placeholder="Example: roasted peanuts")
-    if st.button("Search for food",type="primary"):
-        try:
-            with st.spinner("Finding food products..."):
-                st.session_state.search_results=[p for p in search_off_products(q.strip()) if p.get("code")]
-            if not st.session_state.search_results: st.warning("No matching products found. Try another name.")
-        except Exception as e: st.error(f"Search failed: {e}")
-else:
-    bc=st.text_input("Barcode numbers",placeholder="Type the numbers below the barcode")
-    if st.button("Find food",type="primary"):
-        try:
-            with st.spinner("Loading food information..."):
-                st.session_state.product=get_off_product(bc.strip())
-            st.session_state.search_results=[]; st.session_state.ai_answer=None
-            if not st.session_state.product: st.warning("Product not found. Try searching by name.")
-        except Exception as e: st.error(f"Could not load product: {e}")
+def analyze_photos(food_data_url, storage_data_url, extra_context):
+    key = get_groq_key()
+    if not key:
+        raise RuntimeError("GROQ_API_KEY is missing. Add it in Streamlit app Settings → Secrets.")
+    client = Groq(api_key=key)
+    prompt = f"""
+You are assisting a student food-oxidation screening prototype.
+Study both images:
+1) FOOD PHOTO: describe the food you can visually identify and any visible appearance features only.
+2) STORAGE PHOTO: describe visible storage-environment features only (for example, indoor/outdoor clues, packaging, sunlight, open shelves, refrigerator-like setting). Do not infer exact temperature, humidity, oxygen, storage duration, or invisible conditions from a photo.
+3) State uncertainty and ask for confirmation if food identification is unclear.
+4) Give practical storage suggestions appropriate to the visible context.
+5) Never claim the food is safe or unsafe to eat. A photo cannot confirm chemical rancidity, microbial safety, oxidation level, or remaining shelf life.
+User-provided context: {extra_context}
+Return clear sections titled Food identified, What is visible, Storage-place observations, What cannot be determined from photos, and Practical suggestions.
+"""
+    result = client.chat.completions.create(
+        model=GROQ_VISION_MODEL,
+        messages=[{
+            "role": "user",
+            "content": [
+                {"type": "text", "text": prompt},
+                {"type": "text", "text": "FOOD PHOTO:"},
+                {"type": "image_url", "image_url": {"url": food_data_url}},
+                {"type": "text", "text": "STORAGE LOCATION PHOTO:"},
+                {"type": "image_url", "image_url": {"url": storage_data_url}},
+            ],
+        }],
+        temperature=0.2,
+        max_tokens=900,
+    )
+    return result.choices[0].message.content
 
-if st.session_state.search_results:
-    items=st.session_state.search_results
-    labels=[f"{p.get('product_name') or 'Unnamed food'} · {p.get('brands') or 'Brand not listed'}" for p in items]
-    idx=st.selectbox("Choose the matching food",range(len(items)),format_func=lambda i:labels[i])
-    if st.button("Use this food",type="primary"):
-        try:
-            st.session_state.product=get_off_product(items[idx]["code"])
-            st.session_state.search_results=[]; st.session_state.ai_answer=None
-        except Exception as e: st.error(f"Could not load selected food: {e}")
+# 1. Upload two images
+st.markdown("### 1️⃣ Upload your pictures")
+food_file = st.file_uploader("📷 Picture 1 — Food", type=["jpg", "jpeg", "png"], help="Take a clear picture of the food or its package.")
+storage_file = st.file_uploader("🏠 Picture 2 — Storage place", type=["jpg", "jpeg", "png"], help="Take a picture of the warehouse, room, refrigerator, or shop where it is kept.")
 
-st.markdown("### 2️⃣ Enter storage conditions")
-st.caption("Enter what you know. These are your entries, not live sensor readings.")
-with st.expander("Storage conditions",expanded=True):
-    temperature=st.slider("🌡️ Temperature", -5,60,25,format="%d °C")
-    humidity=st.slider("💧 Humidity",0,100,50,format="%d%%")
-    oxygen=st.slider("🫧 Oxygen level",0,21,21,format="%d%%")
-    light=st.toggle("☀️ Food is exposed to light",value=False)
-    days=st.number_input("📅 Days in storage",0,730,10)
+if food_file:
+    st.image(food_file, caption="Food photo", use_container_width=True)
+if storage_file:
+    st.image(storage_file, caption="Storage-place photo", use_container_width=True)
 
-product=st.session_state.product
-if product:
-    nutrition=get_nutrition(product)
-    conditions={"temperature_C":temperature,"relative_humidity_percent":humidity,"oxygen_percent":oxygen,"light_exposure":light,"storage_days":int(days)}
-    st.markdown("### 3️⃣ Your food information")
-    st.success(f"Food selected: **{product.get('product_name') or 'Unnamed food'}**")
-    st.caption(f"Brand: {product.get('brands') or 'Not listed'} · Barcode: {product.get('code') or 'Not listed'} · Source: Open Food Facts")
-    c1,c2=st.columns(2)
-    fat=nutrition["Total fat (g)"]; sat=nutrition["Saturated fat (g)"]
-    c1.metric("Total fat / 100 g",f"{fat} g" if fat is not None else "Not listed")
-    c2.metric("Saturated fat / 100 g",f"{sat} g" if sat is not None else "Not listed")
-    score,warnings=calculate_experimental_score(nutrition,temperature,humidity,oxygen,light)
-    st.markdown("#### Experimental oxidation screening")
-    if score is None:
-        st.warning("A score cannot be calculated because some fatty-acid information is missing from the food database.")
+# 2. Optional context and actual readings
+st.markdown("### 2️⃣ Add details (optional)")
+location_type = st.selectbox("Where is the food stored?", ["Warehouse", "Room / pantry", "Refrigerator", "Retail shop", "Vehicle / transport", "Other / not sure"])
+product_name = st.text_input("Food name (if you know it)", placeholder="Example: roasted peanuts")
+with st.expander("Add measured storage readings (optional)"):
+    st.caption("Enter readings from a thermometer or sensor if available. Do not estimate values from the photo.")
+    temperature = st.number_input("Temperature (°C)", min_value=-30.0, max_value=80.0, value=25.0, step=0.5)
+    humidity = st.number_input("Relative humidity (%)", min_value=0.0, max_value=100.0, value=50.0, step=1.0)
+    oxygen = st.number_input("Oxygen (%)", min_value=0.0, max_value=100.0, value=21.0, step=0.5)
+    days_stored = st.number_input("Days in storage (if known)", min_value=0, max_value=5000, value=0, step=1)
+    light_exposure = st.selectbox("Direct light exposure", ["Not sure", "Yes", "No"])
+
+# 3. Optional Open Food Facts lookup
+with st.expander("Optional: add product nutrition data"):
+    lookup_mode = st.radio("Find product using", ["Product name", "Barcode"], horizontal=True)
+    if lookup_mode == "Product name":
+        lookup_text = st.text_input("Search food product", placeholder="Example: roasted peanuts", key="off_query")
+        if st.button("Search Open Food Facts"):
+            try:
+                st.session_state.off_results = [p for p in search_off_products(lookup_text.strip()) if p.get("code")]
+                if not st.session_state.off_results:
+                    st.warning("No matching products found.")
+            except Exception as e:
+                st.error(f"Product search failed: {e}")
     else:
-        st.metric("Experimental score",f"{score} / 100"); st.progress(score/100)
-        st.caption("This is an experimental project score, not a measured rancidity level.")
-    for warning in warnings: st.info(warning)
-    with st.expander("View nutrition details"):
-        st.dataframe([{"Nutrient":k,"Amount per 100 g":v if v is not None else "Not available"} for k,v in nutrition.items()],use_container_width=True,hide_index=True)
-    with st.expander("View storage details"):
-        st.write(f"Temperature: **{temperature} °C**")
-        st.write(f"Humidity: **{humidity}%**")
-        st.write(f"Oxygen: **{oxygen}%**")
-        st.write(f"Light exposure: **{'Yes' if light else 'No'}**")
-        st.write(f"Storage duration: **{days} days**")
-    with st.expander("Food science reference information"):
-        st.write("PubChem molecular weights for oleic, linoleic and palmitic acids:")
-        st.json(pubchem_molecular_weights())
-        st.caption("Molecular weights do not show how much of each fatty acid is present in this food.")
-    st.markdown("### 🤖 Ask the AI helper")
-    question=st.text_area("What would you like to know?",value="Explain these results in simple words and suggest how I can store this food better.",height=100)
-    if st.button("Get simple explanation",type="primary"):
+        lookup_text = st.text_input("Product barcode", key="off_barcode")
+        if st.button("Find barcode"):
+            try:
+                st.session_state.off_product = get_off_product(lookup_text.strip())
+                if not st.session_state.off_product:
+                    st.warning("Product not found.")
+            except Exception as e:
+                st.error(f"Product lookup failed: {e}")
+
+if "off_results" not in st.session_state:
+    st.session_state.off_results = []
+if "off_product" not in st.session_state:
+    st.session_state.off_product = None
+
+if st.session_state.off_results:
+    choices = st.session_state.off_results
+    labels = [f"{p.get('product_name') or 'Unnamed'} — {p.get('brands') or 'Brand not listed'}" for p in choices]
+    selected = st.selectbox("Choose product", range(len(choices)), format_func=lambda i: labels[i])
+    if st.button("Use selected product"):
         try:
-            with st.spinner("Preparing a simple explanation..."):
-                answer,error=make_agent_answer(question,product,nutrition,conditions,score,warnings)
-            if error: st.warning(error)
-            st.session_state.ai_answer=answer
-        except Exception as e: st.error(f"AI helper couldn't respond: {e}")
-    if st.session_state.ai_answer:
-        st.markdown("#### 💬 Explanation")
-        st.write(st.session_state.ai_answer)
-else:
-    st.info("Choose a food in Step 1. Its information will appear here.")
+            st.session_state.off_product = get_off_product(choices[selected]["code"])
+            st.session_state.off_results = []
+        except Exception as e:
+            st.error(f"Could not load selected product: {e}")
+
+if st.session_state.off_product:
+    p = st.session_state.off_product
+    st.caption(f"Nutrition source: Open Food Facts · {p.get('product_name') or 'Product name not listed'}")
+    nutrition = get_nutrition(p)
+    st.dataframe([{"Nutrient (per 100 g)": k, "Value": v if v is not None else "Not available"} for k, v in nutrition.items()], use_container_width=True, hide_index=True)
+
+# 4. Generate report
+st.markdown("### 3️⃣ Generate your report")
+st.caption("The AI will inspect visible details in both photos. Optional readings and product data are included when provided.")
+if st.button("🔍 Analyse my food and storage", type="primary", disabled=not (food_file and storage_file)):
+    try:
+        with st.spinner("Analysing both pictures..."):
+            food_url, _ = image_to_data_url(food_file)
+            storage_url, _ = image_to_data_url(storage_file)
+            context = {
+                "user_food_name": product_name or None,
+                "selected_storage_type": location_type,
+                "measured_temperature_C": temperature,
+                "measured_relative_humidity_percent": humidity,
+                "measured_oxygen_percent": oxygen,
+                "days_stored": days_stored,
+                "direct_light_exposure": light_exposure,
+                "Open_Food_Facts_product": (st.session_state.off_product or {}).get("product_name"),
+                "nutrition_per_100g": get_nutrition(st.session_state.off_product) if st.session_state.off_product else None,
+            }
+            report = analyze_photos(food_url, storage_url, context)
+            st.session_state.photo_report = report
+    except Exception as e:
+        st.error(f"Could not complete the photo analysis: {e}")
+
+if "photo_report" in st.session_state and st.session_state.photo_report:
+    st.markdown("### 📋 Your photo analysis report")
+    st.markdown(st.session_state.photo_report)
+
+    if st.session_state.off_product:
+        n = get_nutrition(st.session_state.off_product)
+        score, reason = experimental_score(
+            n, temperature, humidity, oxygen, light_exposure == "Yes"
+        )
+        st.markdown("#### Experimental oxidation screening")
+        if score is None:
+            st.warning(reason)
+        else:
+            st.metric("Experimental screening score", f"{score} / 100")
+            st.progress(score / 100)
+        st.caption("This prototype score is an unvalidated heuristic. It is not a measured oxidation result, probability, food-safety verdict, or validated shelf-life estimate.")
 
 st.divider()
 with st.expander("ℹ️ Important information"):
-    st.write("This is an educational prototype. It estimates oxidation risk from available food and storage information. It does not test the food, measure rancidity, confirm food safety, or provide a validated shelf-life prediction. Database values may be missing or user-submitted.")
-                     
+    st.write(
+        "Photo analysis describes visible features only. A picture cannot confirm chemical rancidity, "
+        "microbial contamination, food safety, or remaining shelf life. Temperature, humidity and oxygen "
+        "must come from actual measurements, not guesses from an image. This is an educational prototype."
+    )                 
 
     
                 
